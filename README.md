@@ -19,6 +19,7 @@ WSK_RMA is a Windows kernel driver that provides remote memory access capabiliti
 - **Module Enumeration**: List loaded modules per process
 - **Kernel Information**: Get kernel base, DTB, and other critical addresses
 - **UDP Discovery**: Auto-discovery on port 53
+- **Authenticated Transport**: HMAC-verified encrypted TCP command channel
 - **LeechCore Compatible**: Works with LeechCore's RMA device
 
 ### Architecture
@@ -110,6 +111,7 @@ WSK_RMA 是一个 Windows 内核驱动，通过 WSK (Windows Sockets Kernel) 提
 - **模块枚举**：列出进程加载的模块
 - **内核信息**：获取内核基址、DTB 等关键地址
 - **UDP 发现**：端口 53 自动发现
+- **链路保护**：TCP 命令通道使用 HMAC 校验和加密封装
 - **LeechCore 兼容**：支持 LeechCore 的 RMA 设备
 
 ### 架构
@@ -164,6 +166,11 @@ WSK_RMA 是一个 Windows 内核驱动，通过 WSK (Windows Sockets Kernel) 提
 # 使用 LeechCore 连接
 leechcore -device rma://192.168.1.100:5555
 ```
+
+### 安全说明
+
+- TCP 命令通道现在会对完整协议消息进行加密，并对每个消息做 HMAC-SHA256 完整性校验。
+- 当前实现使用仓库内的预共享密钥常量；部署前应在 `secure_channel.h` 中替换为每个环境唯一的密钥。
 
 ### 目录结构
 

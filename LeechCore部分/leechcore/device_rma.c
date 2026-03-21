@@ -8,6 +8,7 @@
 #pragma comment(lib, "ws2_32.lib")
 
 #include "leechcore_device.h"
+#include "../../secure_channel.h"
 
 // 协议常量
 #define RMA_DISCOVERY_PORT      53
@@ -25,7 +26,7 @@
 #define SCATTER_MAX_ENTRIES     256
 #define SCATTER_PAGE_SIZE       0x1000
 #define RMA_SEND_BUF_SIZE       (2 * 1024 * 1024)
-#define RMA_RECV_BUF_SIZE       (2 * 1024 * 1024)
+#define RMA_RECV_BUF_SIZE       ((2 * 1024 * 1024) + sizeof(RMA_RESPONSE) + 256)
 #define MAX_MEMORY_RUNS         64
 
 #pragma pack(push, 1)
@@ -109,6 +110,46 @@ typedef struct {
 // 静态缓冲区
 static BYTE g_SendBuf[sizeof(RMA_REQUEST) + SCATTER_MAX_ENTRIES * sizeof(RMA_SCATTER_REQ)];
 static BYTE g_RecvBuf[RMA_RECV_BUF_SIZE];
+
+static BOOL RmaSendAll(SOCKET sock, const BYTE* buf, DWORD cb) {
+    DWORD sent = 0;
+    while (sent < cb) {
+        int ret = send(sock, (const char*)buf + sent, cb - sent, 0);
+        if (ret <= 0) return FALSE;
+        sent += (DWORD)ret;
+    }
+    return TRUE;
+}
+
+static BOOL RmaRecvAll(SOCKET sock, BYTE* buf, DWORD cb) {
+    DWORD received = 0;
+    while (received < cb) {
+        int ret = recv(sock, (char*)buf + received, cb - received, MSG_WAITALL);
+        if (ret <= 0) return FALSE;
+        received += (DWORD)ret;
+    }
+    return TRUE;
+}
+
+static BOOL RmaSendSecureMessage(PRMA_CTX ctx, BYTE messageType, DWORD sequence, BYTE* payload, DWORD cbPayload) {
+    SECURE_CHANNEL_HEADER header;
+
+    ScEncryptMessage(messageType, sequence, payload, cbPayload, &header);
+    if (!RmaSendAll(ctx->sock, (const BYTE*)&header, (DWORD)sizeof(header))) return FALSE;
+    if (cbPayload && !RmaSendAll(ctx->sock, payload, cbPayload)) return FALSE;
+    return TRUE;
+}
+
+static BOOL RmaRecvSecureMessage(PRMA_CTX ctx, BYTE expectedType, DWORD expectedSequence, BYTE* payload, DWORD cbPayloadCapacity, PDWORD pcbPayload) {
+    SECURE_CHANNEL_HEADER header;
+
+    if (!RmaRecvAll(ctx->sock, (BYTE*)&header, (DWORD)sizeof(header))) return FALSE;
+    if (header.Sequence != expectedSequence || header.PlaintextLength > cbPayloadCapacity) return FALSE;
+    if (header.PlaintextLength && !RmaRecvAll(ctx->sock, payload, header.PlaintextLength)) return FALSE;
+    if (!ScDecryptMessage(&header, expectedType, payload, header.PlaintextLength)) return FALSE;
+    if (pcbPayload) *pcbPayload = header.PlaintextLength;
+    return TRUE;
+}
 
 // 从 rma.ini 读取 IP
 static BOOL RmaLoadIni(PRMA_CTX ctx) {
@@ -196,44 +237,60 @@ static BOOL RmaConnect(PRMA_CTX ctx) {
 // 通用请求发送
 static BOOL RmaSend(PRMA_CTX ctx, BYTE cmd, PBYTE in, DWORD cbIn, PBYTE out, DWORD cbOut, PDWORD pcbOut, PBYTE pStatus) {
     RMA_REQUEST req = {0};
-    RMA_RESPONSE rsp = {0};
+    RMA_RESPONSE *rsp;
+    DWORD cbRsp = 0;
+    DWORD sequence;
+    DWORD cbReq = (DWORD)sizeof(req) + cbIn;
+    PBYTE requestBuffer = g_SendBuf;
+    BOOL allocatedRequestBuffer = FALSE;
     
     req.Magic = RMA_STEALTH_MAGIC;
     req.Version = 1;
     req.Command = cmd;
     req.Sequence = ++ctx->dwSeq;
     req.DataLength = cbIn;
-    
-    if (send(ctx->sock, (char*)&req, sizeof(req), 0) != sizeof(req)) return FALSE;
-    if (cbIn && in && send(ctx->sock, (char*)in, cbIn, 0) != (int)cbIn) return FALSE;
-    if (recv(ctx->sock, (char*)&rsp, sizeof(rsp), MSG_WAITALL) != sizeof(rsp)) return FALSE;
-    if (rsp.Magic != RMA_STEALTH_MAGIC) return FALSE;
-    
-    if (pStatus) *pStatus = rsp.Status;
-    if (pcbOut) *pcbOut = rsp.DataLength;
-    
-    if (rsp.DataLength && out && cbOut) {
-        DWORD n = min(rsp.DataLength, cbOut);
-        if (recv(ctx->sock, (char*)out, n, MSG_WAITALL) != (int)n) return FALSE;
-        if (rsp.DataLength > cbOut) {
-            BYTE drain[1024];
-            DWORD left = rsp.DataLength - cbOut;
-            while (left) {
-                int chunk = min(left, sizeof(drain));
-                recv(ctx->sock, (char*)drain, chunk, MSG_WAITALL);
-                left -= chunk;
-            }
-        }
+
+    if (sizeof(g_RecvBuf) < sizeof(RMA_RESPONSE)) return FALSE;
+    if (cbReq > (DWORD)sizeof(g_SendBuf)) {
+        requestBuffer = (PBYTE)LocalAlloc(0, cbReq);
+        if (!requestBuffer) return FALSE;
+        allocatedRequestBuffer = TRUE;
     }
+
+    memcpy(requestBuffer, &req, sizeof(req));
+    if (cbIn && in) memcpy(requestBuffer + sizeof(req), in, cbIn);
+
+    sequence = req.Sequence;
+    if (!RmaSendSecureMessage(ctx, SECURE_CHANNEL_TYPE_REQUEST, sequence, requestBuffer, cbReq)) goto cleanup;
+    if (!RmaRecvSecureMessage(ctx, SECURE_CHANNEL_TYPE_RESPONSE, sequence, g_RecvBuf, (DWORD)sizeof(g_RecvBuf), &cbRsp)) goto cleanup;
+    if (cbRsp < sizeof(RMA_RESPONSE)) goto cleanup;
+
+    rsp = (RMA_RESPONSE*)g_RecvBuf;
+    if (rsp->Magic != RMA_STEALTH_MAGIC || rsp->Sequence != sequence) goto cleanup;
+    if (cbRsp != (DWORD)sizeof(RMA_RESPONSE) + rsp->DataLength) goto cleanup;
+
+    if (pStatus) *pStatus = rsp->Status;
+    if (pcbOut) *pcbOut = rsp->DataLength;
+
+    if (rsp->DataLength && out && cbOut) {
+        DWORD n = min(rsp->DataLength, cbOut);
+        memcpy(out, g_RecvBuf + sizeof(RMA_RESPONSE), n);
+    }
+    if (allocatedRequestBuffer) LocalFree(requestBuffer);
     return TRUE;
+
+cleanup:
+    if (allocatedRequestBuffer) LocalFree(requestBuffer);
+    return FALSE;
 }
 
 // 批量读取物理内存
 static BOOL RmaReadScatter(PRMA_CTX ctx, PPMEM_SCATTER ppMEMs, DWORD cMEMs, PDWORD pcSuccess) {
     RMA_REQUEST *pReq = (RMA_REQUEST*)g_SendBuf;
     RMA_SCATTER_REQ *pReqs = (RMA_SCATTER_REQ*)(g_SendBuf + sizeof(RMA_REQUEST));
-    RMA_RESPONSE rsp = {0};
+    RMA_RESPONSE *rsp;
     DWORD i, cbSend, cbRsp, cSuccess = 0;
+    DWORD sequence;
     
     if (!cMEMs || cMEMs > SCATTER_MAX_ENTRIES) return FALSE;
     
@@ -252,17 +309,20 @@ static BOOL RmaReadScatter(PRMA_CTX ctx, PPMEM_SCATTER ppMEMs, DWORD cMEMs, PDWO
     }
     
     cbSend = sizeof(RMA_REQUEST) + pReq->DataLength;
-    if (send(ctx->sock, (char*)g_SendBuf, cbSend, 0) != (int)cbSend) return FALSE;
-    if (recv(ctx->sock, (char*)&rsp, sizeof(rsp), MSG_WAITALL) != sizeof(rsp)) return FALSE;
-    if (rsp.Magic != RMA_STEALTH_MAGIC) return FALSE;
-    
-    cbRsp = rsp.DataLength;
+    sequence = pReq->Sequence;
+    if (!RmaSendSecureMessage(ctx, SECURE_CHANNEL_TYPE_REQUEST, sequence, g_SendBuf, cbSend)) return FALSE;
+    if (!RmaRecvSecureMessage(ctx, SECURE_CHANNEL_TYPE_RESPONSE, sequence, g_RecvBuf, (DWORD)sizeof(g_RecvBuf), &cbRsp)) return FALSE;
+    if (cbRsp < sizeof(RMA_RESPONSE)) return FALSE;
+
+    rsp = (RMA_RESPONSE*)g_RecvBuf;
+    if (rsp->Magic != RMA_STEALTH_MAGIC || rsp->Sequence != sequence) return FALSE;
+    if (cbRsp != (DWORD)sizeof(RMA_RESPONSE) + rsp->DataLength) return FALSE;
+
+    cbRsp = rsp->DataLength;
     if (cbRsp == 0) { if (pcSuccess) *pcSuccess = 0; return TRUE; }
-    if (cbRsp > sizeof(g_RecvBuf)) return FALSE;
-    if (recv(ctx->sock, (char*)g_RecvBuf, cbRsp, MSG_WAITALL) != (int)cbRsp) return FALSE;
     
-    PBYTE ptr = g_RecvBuf;
-    PBYTE end = g_RecvBuf + cbRsp;
+    PBYTE ptr = g_RecvBuf + sizeof(RMA_RESPONSE);
+    PBYTE end = ptr + cbRsp;
     for (i = 0; i < cMEMs && ptr + sizeof(RMA_SCATTER_RSP) <= end; i++) {
         RMA_SCATTER_RSP *pRsp = (RMA_SCATTER_RSP*)ptr;
         ptr += sizeof(RMA_SCATTER_RSP);

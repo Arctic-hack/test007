@@ -1,6 +1,7 @@
 ﻿// rma_server.c : 远程内存访问服务
 
 #include "rma_server.h"
+#include "../secure_channel.h"
 
 // 端口发现常量
 #define PORT_RANGE_MIN      10000
@@ -31,7 +32,8 @@ static KEVENT g_ClientThreadsDrainedEvent;
 static BOOLEAN g_RmaRunning = FALSE;
 static USHORT g_ActualTcpPort = 0;
 
-#define RMA_BUFFER_SIZE (STEALTH_MAX_PAYLOAD + STEALTH_RESPONSE_SIZE + 256)
+#define RMA_PLAINTEXT_BUFFER_SIZE (STEALTH_REQUEST_SIZE + STEALTH_MAX_PAYLOAD + 256)
+#define RMA_CIPHERTEXT_BUFFER_SIZE (RMA_PLAINTEXT_BUFFER_SIZE + sizeof(SECURE_CHANNEL_HEADER))
 #define RMA_INITIAL_BUFFER_SIZE MAX_PACKET_SIZE
 
 // 统一清理启动阶段资源
@@ -182,11 +184,31 @@ static ULONG BuildErrorResponse(PSTEALTH_REQUEST Request, PSTEALTH_RESPONSE Resp
     return STEALTH_RESPONSE_SIZE;
 }
 
+static ULONG BuildSecureErrorResponse(
+    ULONG sequence,
+    UCHAR status,
+    PSECURE_CHANNEL_HEADER SecureHeader,
+    PUCHAR CiphertextBuffer)
+{
+    STEALTH_RESPONSE response;
+
+    RtlZeroMemory(&response, sizeof(response));
+    response.Magic = STEALTH_MAGIC;
+    response.Version = STEALTH_VERSION;
+    response.Status = status;
+    response.Sequence = sequence;
+    response.DataLength = 0;
+
+    RtlCopyMemory(CiphertextBuffer, &response, sizeof(response));
+    ScEncryptMessage(SECURE_CHANNEL_TYPE_RESPONSE, sequence, CiphertextBuffer, sizeof(response), SecureHeader);
+    return sizeof(SECURE_CHANNEL_HEADER) + sizeof(response);
+}
+
 static NTSTATUS EnsureBufferCapacity(PUCHAR* Buffer, PULONG Capacity, ULONG Required, ULONG Tag)
 {
     PUCHAR newBuffer;
 
-    if (!Buffer || !Capacity || Required == 0 || Required > RMA_BUFFER_SIZE) {
+    if (!Buffer || !Capacity || Required == 0 || Required > RMA_CIPHERTEXT_BUFFER_SIZE) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -488,11 +510,12 @@ static VOID RmaClientThread(PVOID Context)
     PUCHAR SendBuffer = NULL;
     ULONG RecvBufferCapacity = 0;
     ULONG SendBufferCapacity = 0;
+    SECURE_CHANNEL_HEADER SecureRequestHeader;
 
     Status = EnsureBufferCapacity(&RecvBuffer, &RecvBufferCapacity, RMA_INITIAL_BUFFER_SIZE, 'amrR');
     if (!NT_SUCCESS(Status)) goto cleanup;
 
-    Status = EnsureBufferCapacity(&SendBuffer, &SendBufferCapacity, RMA_INITIAL_BUFFER_SIZE, 'amrS');
+    Status = EnsureBufferCapacity(&SendBuffer, &SendBufferCapacity, RMA_INITIAL_BUFFER_SIZE + sizeof(SECURE_CHANNEL_HEADER), 'amrS');
     if (!NT_SUCCESS(Status)) goto cleanup;
 
     while (TRUE) {
@@ -502,47 +525,101 @@ static VOID RmaClientThread(PVOID Context)
         ULONG RequestDataLen = 0;
         PUCHAR ResponseData;
         ULONG ResponseLen;
+        ULONG PlaintextLength;
+        PSECURE_CHANNEL_HEADER SecureResponseHeader;
+        ULONG SecureResponseLen;
         LARGE_INTEGER ZeroTimeout = { .QuadPart = 0 };
 
         Status = KeWaitForSingleObject(&g_RmaShutdownEvent, Executive, KernelMode, FALSE, &ZeroTimeout);
         if (Status == STATUS_SUCCESS) break;
 
-        Status = ReceiveExact(ClientSocket, RecvBuffer, STEALTH_REQUEST_SIZE);
+        Status = ReceiveExact(ClientSocket, (PUCHAR)&SecureRequestHeader, sizeof(SecureRequestHeader));
         if (!NT_SUCCESS(Status)) break;
 
+        if (SecureRequestHeader.PlaintextLength == 0 ||
+            SecureRequestHeader.PlaintextLength > RMA_PLAINTEXT_BUFFER_SIZE) {
+            SecureResponseHeader = (PSECURE_CHANNEL_HEADER)SendBuffer;
+            SecureResponseLen = BuildSecureErrorResponse(
+                SecureRequestHeader.Sequence,
+                STEALTH_ERROR_INVALID_PARAM,
+                SecureResponseHeader,
+                SendBuffer + sizeof(SECURE_CHANNEL_HEADER));
+            Status = SendExact(ClientSocket, SendBuffer, SecureResponseLen);
+            break;
+        }
+
+        Status = EnsureBufferCapacity(&RecvBuffer, &RecvBufferCapacity, SecureRequestHeader.PlaintextLength, 'amrR');
+        if (!NT_SUCCESS(Status)) break;
+
+        Status = ReceiveExact(ClientSocket, RecvBuffer, SecureRequestHeader.PlaintextLength);
+        if (!NT_SUCCESS(Status)) break;
+
+        if (!ScDecryptMessage(&SecureRequestHeader, SECURE_CHANNEL_TYPE_REQUEST, RecvBuffer, SecureRequestHeader.PlaintextLength)) {
+            SecureResponseHeader = (PSECURE_CHANNEL_HEADER)SendBuffer;
+            SecureResponseLen = BuildSecureErrorResponse(
+                SecureRequestHeader.Sequence,
+                STEALTH_ERROR_ACCESS_DENIED,
+                SecureResponseHeader,
+                SendBuffer + sizeof(SECURE_CHANNEL_HEADER));
+            Status = SendExact(ClientSocket, SendBuffer, SecureResponseLen);
+            break;
+        }
+
+        PlaintextLength = SecureRequestHeader.PlaintextLength;
         Request = (PSTEALTH_REQUEST)RecvBuffer;
-        if (!IS_VALID_STEALTH_REQUEST(Request, STEALTH_REQUEST_SIZE)) {
-            Status = STATUS_INVALID_PARAMETER;
+        if (PlaintextLength < STEALTH_REQUEST_SIZE ||
+            !IS_VALID_STEALTH_REQUEST(Request, PlaintextLength) ||
+            Request->Sequence != SecureRequestHeader.Sequence) {
+            SecureResponseHeader = (PSECURE_CHANNEL_HEADER)SendBuffer;
+            SecureResponseLen = BuildSecureErrorResponse(
+                SecureRequestHeader.Sequence,
+                STEALTH_ERROR_INVALID_PARAM,
+                SecureResponseHeader,
+                SendBuffer + sizeof(SECURE_CHANNEL_HEADER));
+            Status = SendExact(ClientSocket, SendBuffer, SecureResponseLen);
             break;
         }
 
         if (Request->DataLength > 0) {
-            if (Request->DataLength > STEALTH_MAX_PAYLOAD) {
-                Response = (PSTEALTH_RESPONSE)SendBuffer;
-                ResponseLen = BuildErrorResponse(Request, Response, STEALTH_ERROR_INVALID_PARAM);
-                Status = SendExact(ClientSocket, SendBuffer, ResponseLen);
+            if (Request->DataLength > STEALTH_MAX_PAYLOAD ||
+                PlaintextLength != (STEALTH_REQUEST_SIZE + Request->DataLength)) {
+                SecureResponseHeader = (PSECURE_CHANNEL_HEADER)SendBuffer;
+                SecureResponseLen = BuildSecureErrorResponse(
+                    Request->Sequence,
+                    STEALTH_ERROR_INVALID_PARAM,
+                    SecureResponseHeader,
+                    SendBuffer + sizeof(SECURE_CHANNEL_HEADER));
+                Status = SendExact(ClientSocket, SendBuffer, SecureResponseLen);
                 break;
             }
 
-            Status = EnsureBufferCapacity(&RecvBuffer, &RecvBufferCapacity, STEALTH_REQUEST_SIZE + Request->DataLength, 'amrR');
-            if (!NT_SUCCESS(Status)) break;
-
-            Request = (PSTEALTH_REQUEST)RecvBuffer;
-            Status = ReceiveExact(ClientSocket, RecvBuffer + STEALTH_REQUEST_SIZE, Request->DataLength);
-            if (!NT_SUCCESS(Status)) break;
-
             RequestData = RecvBuffer + STEALTH_REQUEST_SIZE;
             RequestDataLen = Request->DataLength;
+        } else if (PlaintextLength != STEALTH_REQUEST_SIZE) {
+            SecureResponseHeader = (PSECURE_CHANNEL_HEADER)SendBuffer;
+            SecureResponseLen = BuildSecureErrorResponse(
+                Request->Sequence,
+                STEALTH_ERROR_INVALID_PARAM,
+                SecureResponseHeader,
+                SendBuffer + sizeof(SECURE_CHANNEL_HEADER));
+            Status = SendExact(ClientSocket, SendBuffer, SecureResponseLen);
+            break;
         }
 
-        Status = EnsureBufferCapacity(&SendBuffer, &SendBufferCapacity, GetExpectedResponseCapacity(Request), 'amrS');
+        Status = EnsureBufferCapacity(
+            &SendBuffer,
+            &SendBufferCapacity,
+            sizeof(SECURE_CHANNEL_HEADER) + GetExpectedResponseCapacity(Request),
+            'amrS');
         if (!NT_SUCCESS(Status)) break;
 
-        Response = (PSTEALTH_RESPONSE)SendBuffer;
-        ResponseData = SendBuffer + STEALTH_RESPONSE_SIZE;
+        SecureResponseHeader = (PSECURE_CHANNEL_HEADER)SendBuffer;
+        Response = (PSTEALTH_RESPONSE)(SendBuffer + sizeof(SECURE_CHANNEL_HEADER));
+        ResponseData = (PUCHAR)Response + STEALTH_RESPONSE_SIZE;
         ResponseLen = ProcessCommand(Request, RequestData, RequestDataLen, Response, ResponseData);
+        ScEncryptMessage(SECURE_CHANNEL_TYPE_RESPONSE, Request->Sequence, (PUCHAR)Response, ResponseLen, SecureResponseHeader);
 
-        Status = SendExact(ClientSocket, SendBuffer, ResponseLen);
+        Status = SendExact(ClientSocket, SendBuffer, sizeof(SECURE_CHANNEL_HEADER) + ResponseLen);
         if (!NT_SUCCESS(Status)) break;
     }
 
