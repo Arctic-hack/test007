@@ -3,8 +3,6 @@
 #include "rma_server.h"
 
 // 端口发现常量
-#define DISCOVERY_PORT      53
-#define DISCOVERY_MAGIC     0x444E5331
 #define PORT_RANGE_MIN      10000
 #define PORT_RANGE_MAX      60000
 
@@ -28,10 +26,232 @@ static PWSK_SOCKET g_DiscoverySocket = NULL;
 static KEVENT g_RmaShutdownEvent;
 static PETHREAD g_RmaThread = NULL;
 static PETHREAD g_DiscoveryThread = NULL;
+static LONG g_ActiveClientThreads = 0;
+static KEVENT g_ClientThreadsDrainedEvent;
 static BOOLEAN g_RmaRunning = FALSE;
 static USHORT g_ActualTcpPort = 0;
 
 #define RMA_BUFFER_SIZE (STEALTH_MAX_PAYLOAD + STEALTH_RESPONSE_SIZE + 256)
+#define RMA_INITIAL_BUFFER_SIZE MAX_PACKET_SIZE
+
+// 统一清理启动阶段资源
+static VOID CleanupServerResources(BOOLEAN cleanupMemOps)
+{
+    if (g_DiscoverySocket) {
+        WskCloseSocket(g_DiscoverySocket);
+        g_DiscoverySocket = NULL;
+    }
+
+    if (g_RmaListenSocket) {
+        WskCloseSocket(g_RmaListenSocket);
+        g_RmaListenSocket = NULL;
+    }
+
+    g_ActualTcpPort = 0;
+
+    if (cleanupMemOps) {
+        MemOps_Cleanup();
+    }
+}
+
+static VOID CleanupServerThreads(VOID)
+{
+    if (g_DiscoveryThread) {
+        KeWaitForSingleObject(g_DiscoveryThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(g_DiscoveryThread);
+        g_DiscoveryThread = NULL;
+    }
+
+    if (g_RmaThread) {
+        KeWaitForSingleObject(g_RmaThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(g_RmaThread);
+        g_RmaThread = NULL;
+    }
+}
+
+static NTSTATUS ReceiveExact(PWSK_SOCKET Socket, PUCHAR Buffer, ULONG Length)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG totalReceived = 0;
+
+    while (totalReceived < Length) {
+        ULONG bytesReceived = 0;
+
+        Status = WskReceive(Socket, Buffer + totalReceived, Length - totalReceived, 0, &bytesReceived);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+
+        if (bytesReceived == 0) {
+            return STATUS_CONNECTION_DISCONNECTED;
+        }
+
+        totalReceived += bytesReceived;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SendExact(PWSK_SOCKET Socket, PUCHAR Buffer, ULONG Length)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG totalSent = 0;
+
+    while (totalSent < Length) {
+        ULONG bytesSent = 0;
+
+        Status = WskSend(Socket, Buffer + totalSent, Length - totalSent, 0, &bytesSent);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+
+        if (bytesSent == 0) {
+            return STATUS_CONNECTION_DISCONNECTED;
+        }
+
+        totalSent += bytesSent;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CreateReferencedSystemThread(
+    PKSTART_ROUTINE StartRoutine,
+    PVOID Context,
+    PETHREAD* ThreadObject)
+{
+    NTSTATUS status;
+    HANDLE threadHandle = NULL;
+    OBJECT_ATTRIBUTES objAttr;
+
+    if (!ThreadObject) return STATUS_INVALID_PARAMETER;
+
+    *ThreadObject = NULL;
+    InitializeObjectAttributes(&objAttr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, &objAttr, NULL, NULL, StartRoutine, Context);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID*)ThreadObject, NULL);
+    ZwClose(threadHandle);
+    return status;
+}
+
+static NTSTATUS CreateDetachedSystemThread(PKSTART_ROUTINE StartRoutine, PVOID Context)
+{
+    NTSTATUS status;
+    HANDLE threadHandle = NULL;
+    OBJECT_ATTRIBUTES objAttr;
+
+    InitializeObjectAttributes(&objAttr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, &objAttr, NULL, NULL, StartRoutine, Context);
+    if (NT_SUCCESS(status)) {
+        ZwClose(threadHandle);
+    }
+
+    return status;
+}
+
+static VOID TrackClientThreadStart(VOID)
+{
+    if (InterlockedIncrement(&g_ActiveClientThreads) == 1) {
+        KeClearEvent(&g_ClientThreadsDrainedEvent);
+    }
+}
+
+static VOID TrackClientThreadStop(VOID)
+{
+    LONG remaining = InterlockedDecrement(&g_ActiveClientThreads);
+    if (remaining <= 0) {
+        InterlockedExchange(&g_ActiveClientThreads, 0);
+        KeSetEvent(&g_ClientThreadsDrainedEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static ULONG BuildErrorResponse(PSTEALTH_REQUEST Request, PSTEALTH_RESPONSE Response, UCHAR Status)
+{
+    Response->Magic = STEALTH_MAGIC;
+    Response->Version = STEALTH_VERSION;
+    Response->Status = Status;
+    Response->Flags = 0;
+    Response->Sequence = Request ? Request->Sequence : 0;
+    Response->Reserved = 0;
+    Response->DataLength = 0;
+    return STEALTH_RESPONSE_SIZE;
+}
+
+static NTSTATUS EnsureBufferCapacity(PUCHAR* Buffer, PULONG Capacity, ULONG Required, ULONG Tag)
+{
+    PUCHAR newBuffer;
+
+    if (!Buffer || !Capacity || Required == 0 || Required > RMA_BUFFER_SIZE) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (*Buffer && *Capacity >= Required) {
+        return STATUS_SUCCESS;
+    }
+
+    newBuffer = ExAllocatePoolWithTag(NonPagedPool, Required, Tag);
+    if (!newBuffer) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (*Buffer) {
+        if (*Capacity > 0) {
+            ULONG bytesToCopy = min(*Capacity, Required);
+            RtlCopyMemory(newBuffer, *Buffer, bytesToCopy);
+        }
+        ExFreePoolWithTag(*Buffer, Tag);
+    }
+
+    *Buffer = newBuffer;
+    *Capacity = Required;
+    return STATUS_SUCCESS;
+}
+
+static ULONG GetExpectedResponseCapacity(PSTEALTH_REQUEST Request)
+{
+    ULONG responseDataLength = 0;
+
+    switch (Request->Command) {
+    case CMD_PING:
+        responseDataLength = 12;
+        break;
+    case CMD_GET_INFO:
+        responseDataLength = sizeof(STEALTH_SYSTEM_INFO);
+        break;
+    case CMD_READ_PHYS:
+    case CMD_READ_VIRT:
+        responseDataLength = min(Request->Size, (ULONG)STEALTH_MAX_PAYLOAD);
+        break;
+    case CMD_WRITE_PHYS:
+    case CMD_WRITE_VIRT:
+        responseDataLength = sizeof(ULONG);
+        break;
+    case CMD_READ_PHYS_SCATTER:
+    case CMD_ENUM_PROCESS:
+    case CMD_ENUM_MODULES:
+        responseDataLength = STEALTH_MAX_PAYLOAD;
+        break;
+    case CMD_VIRT_TO_PHYS:
+        responseDataLength = sizeof(ULONGLONG);
+        break;
+    case CMD_GET_PROCESS_INFO:
+        responseDataLength = sizeof(STEALTH_PROCESS_INFO);
+        break;
+    case CMD_GET_KERNEL_BASE:
+        responseDataLength = sizeof(ULONGLONG) + sizeof(ULONG);
+        break;
+    default:
+        responseDataLength = 0;
+        break;
+    }
+
+    return STEALTH_RESPONSE_SIZE + responseDataLength;
+}
 
 // 生成随机端口
 static USHORT GenerateRandomPort(VOID)
@@ -118,23 +338,33 @@ static ULONG ProcessCommand(
             PSTEALTH_SCATTER_REQ entries = (PSTEALTH_SCATTER_REQ)RequestData;
             ULONG count = Request->Size;
             PUCHAR outPtr = ResponseData;
+            PUCHAR outEnd = ResponseData + STEALTH_MAX_PAYLOAD;
             ULONG i;
-            
+
             if (count > SCATTER_MAX_ENTRIES) count = SCATTER_MAX_ENTRIES;
             if (!RequestData || RequestDataLen < count * sizeof(STEALTH_SCATTER_REQ)) {
                 Response->Status = STEALTH_ERROR_INVALID_PARAM;
                 break;
             }
-            
+
             for (i = 0; i < count; i++) {
-                PSTEALTH_SCATTER_RSP rsp = (PSTEALTH_SCATTER_RSP)outPtr;
-                PUCHAR dataPtr = outPtr + sizeof(STEALTH_SCATTER_RSP);
                 ULONG bytesRead = 0;
                 ULONG reqSize = entries[i].Size;
-                
+                SIZE_T requiredSpace;
+                PSTEALTH_SCATTER_RSP rsp;
+                PUCHAR dataPtr;
+
                 if (reqSize > SCATTER_PAGE_SIZE) reqSize = SCATTER_PAGE_SIZE;
+                requiredSpace = sizeof(STEALTH_SCATTER_RSP) + reqSize;
+                if ((SIZE_T)(outEnd - outPtr) < requiredSpace) {
+                    Response->Status = STEALTH_ERROR_INVALID_PARAM;
+                    break;
+                }
+
+                rsp = (PSTEALTH_SCATTER_RSP)outPtr;
+                dataPtr = outPtr + sizeof(STEALTH_SCATTER_RSP);
                 status = MemOps_ReadPhysical(entries[i].Address, dataPtr, reqSize, &bytesRead);
-                
+
                 if (NT_SUCCESS(status)) {
                     rsp->Status = 0;
                     rsp->Size = bytesRead;
@@ -256,49 +486,71 @@ static VOID RmaClientThread(PVOID Context)
     NTSTATUS Status;
     PUCHAR RecvBuffer = NULL;
     PUCHAR SendBuffer = NULL;
-    ULONG BytesReceived, BytesSent;
-    
-    RecvBuffer = ExAllocatePoolWithTag(NonPagedPool, RMA_BUFFER_SIZE, 'amrR');
-    SendBuffer = ExAllocatePoolWithTag(NonPagedPool, RMA_BUFFER_SIZE, 'amrS');
-    
-    if (!RecvBuffer || !SendBuffer) goto cleanup;
-    
+    ULONG RecvBufferCapacity = 0;
+    ULONG SendBufferCapacity = 0;
+
+    Status = EnsureBufferCapacity(&RecvBuffer, &RecvBufferCapacity, RMA_INITIAL_BUFFER_SIZE, 'amrR');
+    if (!NT_SUCCESS(Status)) goto cleanup;
+
+    Status = EnsureBufferCapacity(&SendBuffer, &SendBufferCapacity, RMA_INITIAL_BUFFER_SIZE, 'amrS');
+    if (!NT_SUCCESS(Status)) goto cleanup;
+
     while (TRUE) {
-        LARGE_INTEGER ZeroTimeout = { .QuadPart = 0 };
-        Status = KeWaitForSingleObject(&g_RmaShutdownEvent, Executive, KernelMode, FALSE, &ZeroTimeout);
-        if (Status == STATUS_SUCCESS) break;
-        
-        RtlZeroMemory(RecvBuffer, RMA_BUFFER_SIZE);
-        Status = WskReceive(ClientSocket, RecvBuffer, STEALTH_REQUEST_SIZE, 0, &BytesReceived);
-        
-        if (!NT_SUCCESS(Status) || BytesReceived == 0) break;
-        
-        PSTEALTH_REQUEST Request = (PSTEALTH_REQUEST)RecvBuffer;
-        if (!IS_VALID_STEALTH_REQUEST(Request, BytesReceived)) continue;
-        
+        PSTEALTH_REQUEST Request;
+        PSTEALTH_RESPONSE Response;
         PUCHAR RequestData = NULL;
         ULONG RequestDataLen = 0;
-        
-        if (Request->DataLength > 0 && Request->DataLength < RMA_BUFFER_SIZE - STEALTH_REQUEST_SIZE) {
-            Status = WskReceive(ClientSocket, RecvBuffer + STEALTH_REQUEST_SIZE, Request->DataLength, 0, &BytesReceived);
-            if (NT_SUCCESS(Status) && BytesReceived > 0) {
-                RequestData = RecvBuffer + STEALTH_REQUEST_SIZE;
-                RequestDataLen = BytesReceived;
-            }
+        PUCHAR ResponseData;
+        ULONG ResponseLen;
+        LARGE_INTEGER ZeroTimeout = { .QuadPart = 0 };
+
+        Status = KeWaitForSingleObject(&g_RmaShutdownEvent, Executive, KernelMode, FALSE, &ZeroTimeout);
+        if (Status == STATUS_SUCCESS) break;
+
+        Status = ReceiveExact(ClientSocket, RecvBuffer, STEALTH_REQUEST_SIZE);
+        if (!NT_SUCCESS(Status)) break;
+
+        Request = (PSTEALTH_REQUEST)RecvBuffer;
+        if (!IS_VALID_STEALTH_REQUEST(Request, STEALTH_REQUEST_SIZE)) {
+            Status = STATUS_INVALID_PARAMETER;
+            break;
         }
-        
-        PSTEALTH_RESPONSE Response = (PSTEALTH_RESPONSE)SendBuffer;
-        PUCHAR ResponseData = SendBuffer + STEALTH_RESPONSE_SIZE;
-        ULONG ResponseLen = ProcessCommand(Request, RequestData, RequestDataLen, Response, ResponseData);
-        
-        Status = WskSend(ClientSocket, SendBuffer, ResponseLen, 0, &BytesSent);
+
+        if (Request->DataLength > 0) {
+            if (Request->DataLength > STEALTH_MAX_PAYLOAD) {
+                Response = (PSTEALTH_RESPONSE)SendBuffer;
+                ResponseLen = BuildErrorResponse(Request, Response, STEALTH_ERROR_INVALID_PARAM);
+                Status = SendExact(ClientSocket, SendBuffer, ResponseLen);
+                break;
+            }
+
+            Status = EnsureBufferCapacity(&RecvBuffer, &RecvBufferCapacity, STEALTH_REQUEST_SIZE + Request->DataLength, 'amrR');
+            if (!NT_SUCCESS(Status)) break;
+
+            Request = (PSTEALTH_REQUEST)RecvBuffer;
+            Status = ReceiveExact(ClientSocket, RecvBuffer + STEALTH_REQUEST_SIZE, Request->DataLength);
+            if (!NT_SUCCESS(Status)) break;
+
+            RequestData = RecvBuffer + STEALTH_REQUEST_SIZE;
+            RequestDataLen = Request->DataLength;
+        }
+
+        Status = EnsureBufferCapacity(&SendBuffer, &SendBufferCapacity, GetExpectedResponseCapacity(Request), 'amrS');
+        if (!NT_SUCCESS(Status)) break;
+
+        Response = (PSTEALTH_RESPONSE)SendBuffer;
+        ResponseData = SendBuffer + STEALTH_RESPONSE_SIZE;
+        ResponseLen = ProcessCommand(Request, RequestData, RequestDataLen, Response, ResponseData);
+
+        Status = SendExact(ClientSocket, SendBuffer, ResponseLen);
         if (!NT_SUCCESS(Status)) break;
     }
-    
+
 cleanup:
     if (RecvBuffer) ExFreePoolWithTag(RecvBuffer, 'amrR');
     if (SendBuffer) ExFreePoolWithTag(SendBuffer, 'amrS');
     WskCloseSocket(ClientSocket);
+    TrackClientThreadStop();
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -319,14 +571,15 @@ static VOID RmaServerThread(PVOID Context)
         Status = WskAccept(g_RmaListenSocket, &ClientSocket, (PSOCKADDR)&LocalAddr, (PSOCKADDR)&RemoteAddr);
         if (!NT_SUCCESS(Status)) continue;
         
-        HANDLE ThreadHandle;
-        OBJECT_ATTRIBUTES ObjAttr;
-        InitializeObjectAttributes(&ObjAttr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-        
-        Status = PsCreateSystemThread(&ThreadHandle, THREAD_ALL_ACCESS, &ObjAttr, NULL, NULL, RmaClientThread, ClientSocket);
-        if (NT_SUCCESS(Status)) {
-            ZwClose(ThreadHandle);
-        } else {
+        if (InterlockedCompareExchange(&g_ActiveClientThreads, 0, 0) >= MAX_CONNECTIONS) {
+            WskCloseSocket(ClientSocket);
+            continue;
+        }
+
+        TrackClientThreadStart();
+        Status = CreateDetachedSystemThread(RmaClientThread, ClientSocket);
+        if (!NT_SUCCESS(Status)) {
+            TrackClientThreadStop();
             WskCloseSocket(ClientSocket);
         }
     }
@@ -375,8 +628,6 @@ NTSTATUS RmaServerStart(VOID)
 {
     NTSTATUS Status;
     SOCKADDR_IN LocalAddr;
-    HANDLE ThreadHandle;
-    OBJECT_ATTRIBUTES ObjAttr;
     
     if (g_RmaRunning) return STATUS_ALREADY_INITIALIZED;
     
@@ -384,13 +635,15 @@ NTSTATUS RmaServerStart(VOID)
     if (!NT_SUCCESS(Status)) return Status;
     
     KeInitializeEvent(&g_RmaShutdownEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&g_ClientThreadsDrainedEvent, NotificationEvent, TRUE);
+    InterlockedExchange(&g_ActiveClientThreads, 0);
     g_ActualTcpPort = GenerateRandomPort();
     
     // UDP 发现服务
     Status = WskCreateSocket(&g_CommManager, AF_INET, SOCK_DGRAM, IPPROTO_UDP, WSK_FLAG_DATAGRAM_SOCKET, &g_DiscoverySocket);
     if (NT_SUCCESS(Status)) {
         WskBuildSockAddr(&LocalAddr, INADDR_ANY, DISCOVERY_PORT);
-        Status = WskBind(g_DiscoverySocket, (PSOCKADDR)&LocalAddr);
+        Status = WskBindDatagramSocket(g_DiscoverySocket, (PSOCKADDR)&LocalAddr);
         if (!NT_SUCCESS(Status)) {
             WskCloseSocket(g_DiscoverySocket);
             g_DiscoverySocket = NULL;
@@ -400,41 +653,45 @@ NTSTATUS RmaServerStart(VOID)
     // TCP 主服务
     Status = WskCreateSocket(&g_CommManager, AF_INET, SOCK_STREAM, IPPROTO_TCP, WSK_FLAG_LISTEN_SOCKET, &g_RmaListenSocket);
     if (!NT_SUCCESS(Status)) {
-        if (g_DiscoverySocket) { WskCloseSocket(g_DiscoverySocket); g_DiscoverySocket = NULL; }
+        CleanupServerResources(TRUE);
         return Status;
     }
     
     WskBuildSockAddr(&LocalAddr, INADDR_ANY, g_ActualTcpPort);
-    Status = WskBind(g_RmaListenSocket, (PSOCKADDR)&LocalAddr);
+    Status = WskBindListenSocket(g_RmaListenSocket, (PSOCKADDR)&LocalAddr);
     if (!NT_SUCCESS(Status)) {
-        WskCloseSocket(g_RmaListenSocket); g_RmaListenSocket = NULL;
-        if (g_DiscoverySocket) { WskCloseSocket(g_DiscoverySocket); g_DiscoverySocket = NULL; }
+        CleanupServerResources(TRUE);
+        return Status;
+    }
+
+    Status = WskListen(g_RmaListenSocket, SOMAXCONN);
+    if (!NT_SUCCESS(Status)) {
+        CleanupServerResources(TRUE);
         return Status;
     }
     
     g_RmaRunning = TRUE;
-    InitializeObjectAttributes(&ObjAttr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    
     // 启动发现线程
     if (g_DiscoverySocket) {
-        Status = PsCreateSystemThread(&ThreadHandle, THREAD_ALL_ACCESS, &ObjAttr, NULL, NULL, DiscoveryThread, NULL);
-        if (NT_SUCCESS(Status)) {
-            ObReferenceObjectByHandle(ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID*)&g_DiscoveryThread, NULL);
-            ZwClose(ThreadHandle);
+        Status = CreateReferencedSystemThread(DiscoveryThread, NULL, &g_DiscoveryThread);
+        if (!NT_SUCCESS(Status)) {
+            g_RmaRunning = FALSE;
+            CleanupServerResources(FALSE);
+            CleanupServerThreads();
+            MemOps_Cleanup();
+            return Status;
         }
     }
-    
+
     // 启动主服务线程
-    Status = PsCreateSystemThread(&ThreadHandle, THREAD_ALL_ACCESS, &ObjAttr, NULL, NULL, RmaServerThread, NULL);
+    Status = CreateReferencedSystemThread(RmaServerThread, NULL, &g_RmaThread);
     if (!NT_SUCCESS(Status)) {
         g_RmaRunning = FALSE;
-        WskCloseSocket(g_RmaListenSocket); g_RmaListenSocket = NULL;
-        if (g_DiscoverySocket) { WskCloseSocket(g_DiscoverySocket); g_DiscoverySocket = NULL; }
+        CleanupServerResources(FALSE);
+        CleanupServerThreads();
+        MemOps_Cleanup();
         return Status;
     }
-    
-    ObReferenceObjectByHandle(ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID*)&g_RmaThread, NULL);
-    ZwClose(ThreadHandle);
     
     LOG("[RMA] Started on port %d (discovery: UDP %d)", g_ActualTcpPort, DISCOVERY_PORT);
     return STATUS_SUCCESS;
@@ -444,25 +701,23 @@ NTSTATUS RmaServerStart(VOID)
 VOID RmaServerStop(VOID)
 {
     if (!g_RmaRunning) return;
-    
+
     g_RmaRunning = FALSE;
     KeSetEvent(&g_RmaShutdownEvent, IO_NO_INCREMENT, FALSE);
-    
-    if (g_DiscoveryThread) {
-        KeWaitForSingleObject(g_DiscoveryThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(g_DiscoveryThread);
-        g_DiscoveryThread = NULL;
+
+    /* 先关闭 socket，确保阻塞中的 Accept/RecvFrom 能及时返回，避免卸载卡死。 */
+    CleanupServerResources(FALSE);
+
+    CleanupServerThreads();
+
+    {
+        LARGE_INTEGER clientDrainTimeout = { .QuadPart = -((LONGLONG)(RECV_TIMEOUT + 5000) * 10000LL) };
+        NTSTATUS waitStatus = KeWaitForSingleObject(&g_ClientThreadsDrainedEvent, Executive, KernelMode, FALSE, &clientDrainTimeout);
+        if (waitStatus == STATUS_TIMEOUT) {
+            LOG("[RMA] Timed out waiting for client threads to drain");
+        }
     }
-    
-    if (g_RmaThread) {
-        KeWaitForSingleObject(g_RmaThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(g_RmaThread);
-        g_RmaThread = NULL;
-    }
-    
-    if (g_DiscoverySocket) { WskCloseSocket(g_DiscoverySocket); g_DiscoverySocket = NULL; }
-    if (g_RmaListenSocket) { WskCloseSocket(g_RmaListenSocket); g_RmaListenSocket = NULL; }
-    
+
     MemOps_Cleanup();
     LOG("[RMA] Stopped");
 }
