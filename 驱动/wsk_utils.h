@@ -12,8 +12,9 @@ NTSTATUS WskCreateSocket(PCOMM_MANAGER Manager, ADDRESS_FAMILY AddressFamily,
     USHORT SocketType, ULONG Protocol, ULONG Flags, PWSK_SOCKET* Socket);
 NTSTATUS WskCloseSocket(PWSK_SOCKET Socket);
 
-// TCP 服务端
-NTSTATUS WskBind(PWSK_SOCKET Socket, PSOCKADDR LocalAddress);
+// Socket 绑定/监听
+NTSTATUS WskBindListenSocket(PWSK_SOCKET Socket, PSOCKADDR LocalAddress);
+NTSTATUS WskBindDatagramSocket(PWSK_SOCKET Socket, PSOCKADDR LocalAddress);
 NTSTATUS WskListen(PWSK_SOCKET Socket, ULONG Backlog);
 NTSTATUS WskAccept(PWSK_SOCKET ListenSocket, PWSK_SOCKET* AcceptSocket,
     PSOCKADDR LocalAddress, PSOCKADDR RemoteAddress);

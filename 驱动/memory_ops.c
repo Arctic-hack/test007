@@ -267,6 +267,111 @@ static ULONG g_OffsetActiveProcessLinks = 0x448;
 static ULONG g_OffsetInheritedFromPid = 0x540;
 static ULONG g_OffsetPeb = 0x550;
 
+static BOOLEAN IsRangeWithinSingleProcessAddressSpace(ULONGLONG va, ULONG size)
+{
+    ULONGLONG end;
+
+    if (size == 0) return FALSE;
+
+    end = va + size - 1;
+    if (end < va) {
+        return FALSE;
+    }
+
+#if defined(_WIN64)
+    if (va > (ULONGLONG)MM_HIGHEST_USER_ADDRESS || end > (ULONGLONG)MM_HIGHEST_USER_ADDRESS) {
+        return FALSE;
+    }
+#endif
+
+    return TRUE;
+}
+
+static NTSTATUS ValidateVirtualRangeReadable(ULONGLONG va, ULONG size)
+{
+    ULONGLONG current = va;
+    ULONGLONG end = va + size;
+
+    if (!IsRangeWithinSingleProcessAddressSpace(va, size)) {
+        return STATUS_INVALID_ADDRESS;
+    }
+
+    while (current < end) {
+        if (!MmIsAddressValid((PVOID)current)) {
+            return STATUS_INVALID_ADDRESS;
+        }
+
+        current = (current + PAGE_SIZE) & ~((ULONGLONG)PAGE_SIZE - 1);
+        if (current == 0) {
+            return STATUS_INTEGER_OVERFLOW;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CopyVirtualMemoryPageByPage(PVOID destination, ULONGLONG sourceVa, ULONG size, PULONG bytesCopied)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG copied = 0;
+
+    if (bytesCopied) *bytesCopied = 0;
+
+    while (copied < size) {
+        ULONG pageOffset = (ULONG)((sourceVa + copied) & (PAGE_SIZE - 1));
+        ULONG chunkSize = min(size - copied, PAGE_SIZE - pageOffset);
+        ULONGLONG currentVa = sourceVa + copied;
+
+        status = ValidateVirtualRangeReadable(currentVa, chunkSize);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        __try {
+            RtlCopyMemory((PUCHAR)destination + copied, (PVOID)currentVa, chunkSize);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+            break;
+        }
+
+        copied += chunkSize;
+    }
+
+    if (bytesCopied) *bytesCopied = copied;
+    return (copied == size) ? STATUS_SUCCESS : status;
+}
+
+static NTSTATUS WriteVirtualMemoryPageByPage(ULONGLONG destinationVa, PVOID source, ULONG size, PULONG bytesCopied)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG copied = 0;
+
+    if (bytesCopied) *bytesCopied = 0;
+
+    while (copied < size) {
+        ULONG pageOffset = (ULONG)((destinationVa + copied) & (PAGE_SIZE - 1));
+        ULONG chunkSize = min(size - copied, PAGE_SIZE - pageOffset);
+        ULONGLONG currentVa = destinationVa + copied;
+
+        status = ValidateVirtualRangeReadable(currentVa, chunkSize);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        __try {
+            RtlCopyMemory((PVOID)currentVa, (PUCHAR)source + copied, chunkSize);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+            break;
+        }
+
+        copied += chunkSize;
+    }
+
+    if (bytesCopied) *bytesCopied = copied;
+    return (copied == size) ? STATUS_SUCCESS : status;
+}
+
 // 初始化
 NTSTATUS MemOps_Initialize(VOID)
 {
@@ -290,8 +395,12 @@ NTSTATUS MemOps_Initialize(VOID)
         g_OffsetPeb = 0x550;
     }
     
-    MemOps_GetKernelBase((PULONGLONG)&g_KernelBase, &g_KernelSize);
-    
+    status = MemOps_GetKernelBase((PULONGLONG)&g_KernelBase, &g_KernelSize);
+    if (!NT_SUCCESS(status) || !g_KernelBase) {
+        LOG("Init: kernel base lookup failed 0x%X", status);
+        return !NT_SUCCESS(status) ? status : STATUS_NOT_FOUND;
+    }
+
     status = InitPteSelfMap();
     if (NT_SUCCESS(status)) {
         LOG("PTE self-map: ENABLED");
@@ -388,17 +497,7 @@ NTSTATUS MemOps_ReadVirtual(ULONG processId, ULONGLONG va, PVOID buffer, ULONG s
     if (!NT_SUCCESS(status)) return status;
     
     KeStackAttachProcess(process, &apcState);
-    __try {
-        if (MmIsAddressValid((PVOID)va)) {
-            RtlCopyMemory(buffer, (PVOID)va, size);
-            transferred = size;
-            status = STATUS_SUCCESS;
-        } else {
-            status = STATUS_INVALID_ADDRESS;
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-    }
+    status = CopyVirtualMemoryPageByPage(buffer, va, size, (PULONG)&transferred);
     KeUnstackDetachProcess(&apcState);
     ObDereferenceObject(process);
     
@@ -420,17 +519,7 @@ NTSTATUS MemOps_WriteVirtual(ULONG processId, ULONGLONG va, PVOID buffer, ULONG 
     if (!NT_SUCCESS(status)) return status;
     
     KeStackAttachProcess(process, &apcState);
-    __try {
-        if (MmIsAddressValid((PVOID)va)) {
-            RtlCopyMemory((PVOID)va, buffer, size);
-            if (bytesWritten) *bytesWritten = size;
-            status = STATUS_SUCCESS;
-        } else {
-            status = STATUS_INVALID_ADDRESS;
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-    }
+    status = WriteVirtualMemoryPageByPage(va, buffer, size, bytesWritten);
     KeUnstackDetachProcess(&apcState);
     ObDereferenceObject(process);
     
@@ -450,16 +539,14 @@ NTSTATUS MemOps_VirtualToPhysical(ULONG processId, ULONGLONG va, PULONGLONG pa)
     if (!NT_SUCCESS(status)) return status;
     
     KeStackAttachProcess(process, &apcState);
-    __try {
-        if (MmIsAddressValid((PVOID)va)) {
+    status = ValidateVirtualRangeReadable(va, sizeof(UCHAR));
+    if (NT_SUCCESS(status)) {
+        __try {
             PHYSICAL_ADDRESS physAddr = MmGetPhysicalAddress((PVOID)va);
             *pa = physAddr.QuadPart;
-            status = STATUS_SUCCESS;
-        } else {
-            status = STATUS_INVALID_ADDRESS;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
         }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
     }
     KeUnstackDetachProcess(&apcState);
     ObDereferenceObject(process);

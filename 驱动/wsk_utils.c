@@ -116,41 +116,84 @@ NTSTATUS WskCloseSocket(PWSK_SOCKET Socket)
 }
 
 // 绑定 Socket
-NTSTATUS WskBind(PWSK_SOCKET Socket, PSOCKADDR LocalAddress)
+typedef enum _WSK_BIND_KIND {
+    WskBindKindListen = 0,
+    WskBindKindDatagram
+} WSK_BIND_KIND;
+
+static NTSTATUS WskBindSocketInternal(PWSK_SOCKET Socket, PSOCKADDR LocalAddress, WSK_BIND_KIND BindKind)
 {
     NTSTATUS Status;
     KEVENT Event;
     PIRP Irp;
-    
+
+    if (!Socket || !LocalAddress) return STATUS_INVALID_PARAMETER;
+
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
     Irp = IoAllocateIrp(1, FALSE);
     if (!Irp) return STATUS_INSUFFICIENT_RESOURCES;
-    
+
     IoSetCompletionRoutine(Irp, WskSimpleCompletionRoutine, &Event, TRUE, TRUE, TRUE);
-    
-    PWSK_PROVIDER_LISTEN_DISPATCH Dispatch = (PWSK_PROVIDER_LISTEN_DISPATCH)Socket->Dispatch;
-    Status = Dispatch->WskBind(Socket, LocalAddress, 0, Irp);
-    
+
+    if (BindKind == WskBindKindDatagram) {
+        PWSK_PROVIDER_DATAGRAM_DISPATCH Dispatch = (PWSK_PROVIDER_DATAGRAM_DISPATCH)Socket->Dispatch;
+        Status = Dispatch->WskBind(Socket, LocalAddress, 0, Irp);
+    } else {
+        PWSK_PROVIDER_LISTEN_DISPATCH Dispatch = (PWSK_PROVIDER_LISTEN_DISPATCH)Socket->Dispatch;
+        Status = Dispatch->WskBind(Socket, LocalAddress, 0, Irp);
+    }
+
     if (Status == STATUS_PENDING) {
         KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
         Status = Irp->IoStatus.Status;
     }
-    
+
     if (NT_SUCCESS(Status)) {
         PSOCKADDR_IN Addr = (PSOCKADDR_IN)LocalAddress;
         LOG("Socket bound to port %d", RtlUshortByteSwap(Addr->sin_port));
     }
-    
+
     IoFreeIrp(Irp);
     return Status;
 }
 
-// 监听 (WSK Listen Socket 创建时已指定，无需显式调用)
+NTSTATUS WskBindListenSocket(PWSK_SOCKET Socket, PSOCKADDR LocalAddress)
+{
+    return WskBindSocketInternal(Socket, LocalAddress, WskBindKindListen);
+}
+
+NTSTATUS WskBindDatagramSocket(PWSK_SOCKET Socket, PSOCKADDR LocalAddress)
+{
+    return WskBindSocketInternal(Socket, LocalAddress, WskBindKindDatagram);
+}
+
+// 监听
 NTSTATUS WskListen(PWSK_SOCKET Socket, ULONG Backlog)
 {
-    UNREFERENCED_PARAMETER(Socket);
-    UNREFERENCED_PARAMETER(Backlog);
-    return STATUS_SUCCESS;
+    NTSTATUS Status;
+    KEVENT Event;
+    PIRP Irp;
+
+    if (!Socket) return STATUS_INVALID_PARAMETER;
+
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp = IoAllocateIrp(1, FALSE);
+    if (!Irp) return STATUS_INSUFFICIENT_RESOURCES;
+
+    IoSetCompletionRoutine(Irp, WskSimpleCompletionRoutine, &Event, TRUE, TRUE, TRUE);
+
+    {
+        PWSK_PROVIDER_LISTEN_DISPATCH Dispatch = (PWSK_PROVIDER_LISTEN_DISPATCH)Socket->Dispatch;
+        Status = Dispatch->WskListen(Socket, Backlog, Irp);
+    }
+
+    if (Status == STATUS_PENDING) {
+        KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+        Status = Irp->IoStatus.Status;
+    }
+
+    IoFreeIrp(Irp);
+    return Status;
 }
 
 // 接受连接
